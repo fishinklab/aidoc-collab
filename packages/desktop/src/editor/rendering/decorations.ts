@@ -38,7 +38,8 @@ export const Revisions = Extension.create({
 
 export function decorations(editor: Editor, props: ReviewProps) {
   const doc = editor.state.doc;
-  if (!props.items.length && !props.feedbackAnchors.length) return DecorationSet.empty;
+  const summaries = new Map<string, string>();
+  if (!props.items.length && !props.feedbackAnchors.length) return { set: DecorationSet.empty, summaries };
   const map = sourceIndex(doc, props.markdown, editor.markdown!);
   const list: Decoration[] = [];
   function inline(span: Range, kind: string, id: string, tone: ReasonTone) {
@@ -56,6 +57,27 @@ export function decorations(editor: Editor, props: ReviewProps) {
       }
     }
     return spans.length > 0;
+  }
+  function removal(span: Range, item: RevisionItem, tone: ReasonTone) {
+    const blocks = map.blocks.filter(b => b.start < span.end && b.end > span.start && b.node.textContent);
+    const whole = blocks.filter(b => b.start >= span.start && b.end <= span.end);
+    if (item.kind !== "delete" || !blocks.length || (blocks.length === 1 && !whole.length)) {
+      inline(span, "removed", item.id, tone);
+      return;
+    }
+    // 节点装饰只覆盖完整块。跨段选区两端未选中的正文不能染色。
+    inline(span, "removed block-text", item.id, tone);
+    const state = props.active === item.id ? " hot" : props.linked.has(item.id) ? " linked" : "";
+    for (const block of whole) {
+      list.push(Decoration.node(block.from, block.to, {
+        class: "block-removal" + state,
+        "data-revision": item.id, "data-reason-tone": tone,
+      }));
+    }
+    const text = map.spans(span).map(({ from, to }) => doc.textBetween(from, to)).join("");
+    const count = Array.from(text.replace(/\s/gu, "")).length;
+    const prefix = whole.length === blocks.length ? "删除 " : "跨段删除 · ";
+    summaries.set(item.id, prefix + blocks.length + " 段 · " + count + " 字");
   }
   for (const [index, item] of props.items.entries()) {
     const range = revisionRange(props.base, item);
@@ -103,11 +125,11 @@ export function decorations(editor: Editor, props: ReviewProps) {
     } else if (props.humanView) {
       const span = props.humanView.spans.get(item.id);
       if (!span) continue;
-      if (item.originalText) inline(span.removed, "removed", item.id, tone);
+      if (item.originalText) removal(span.removed, item, tone);
       if (item.proposedText) inline(span.added, "added", item.id, tone);
       widget(map.point(span.added.end, -1));
     } else {
-      if (item.kind !== "insert") inline(range, "removed", item.id, tone);
+      if (item.kind !== "insert") removal(range, item, tone);
       widget(map.point(range.end, -1), item.proposedText);
     }
   }
@@ -121,13 +143,14 @@ export function decorations(editor: Editor, props: ReviewProps) {
     marker.setAttribute("aria-label", "定位拒绝反馈");
     list.push(Decoration.widget(map.point(range.start, 1), marker, { key: id, side: 1 }));
   }
-  return DecorationSet.create(doc, list);
+  return { set: DecorationSet.create(doc, list), summaries };
 }
 
 export function drawOutlines(layer: HTMLDivElement, editor: HTMLElement) {
   const origin = layer.getBoundingClientRect();
   const lines: { id: string; tone: string; linked: boolean; top: number; bottom: number; left: number; right: number }[] = [];
   for (const node of editor.querySelectorAll<HTMLElement>(".revision.hot, .revision.linked")) {
+    if (node.classList.contains("block-text")) continue;
     const owner = node.closest<HTMLElement>("[data-revision]");
     const id = owner?.dataset.revision;
     const tone = owner?.dataset.reasonTone;

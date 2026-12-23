@@ -68,6 +68,8 @@ function App() {
   const [versionId, setVersionId] = useState("");
   const [clean, setClean] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
+  const [summaries, setSummaries] = useState(new Map<string, string>());
+  const newComment = useRef<string | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
   const [submissionPhase, setSubmissionPhase] = useState<SubmissionPhase>("idle");
   const [busy, setBusy] = useState(false);
@@ -198,7 +200,7 @@ function App() {
       if (!latest || next.review.updatedAt >= latest.review.updatedAt) {
         if (sessionRef.current?.review.documentPath === path) {
           storeSession(next);
-          setStatus("草稿已保存");
+          if (!pending.current.has(path)) setStatus("草稿已保存");
         } else fileStates.current.set(path, next);
       }
     });
@@ -269,10 +271,23 @@ function App() {
 
   function highlight(id: string, origin: "editor" | "panel") {
     setSelected(id);
-    const selector = origin === "editor" ? ".reason-panel [data-target]" : ".editor-shell [data-revision]";
-    const nodes = workspace.current?.querySelectorAll<HTMLElement>(selector) ?? [];
-    const node = [...nodes].find((element) => (origin === "editor" ? element.dataset.target : element.dataset.revision) === id);
-    node?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+    const currentRail = rail.current;
+    if (!currentRail) return;
+    requestAnimationFrame(async () => {
+      // 等收起和展开的高度过渡结束，避免用中间帧的卡底计算滚动距离。
+      const resizing = currentRail.getAnimations({ subtree: true }).filter(animation =>
+        animation instanceof CSSTransition && animation.transitionProperty.startsWith("padding"));
+      await Promise.allSettled(resizing.map(animation => animation.finished));
+      requestAnimationFrame(() => {
+        const card = currentRail.querySelector<HTMLElement>("[data-expanded=true]");
+        if (rail.current !== currentRail || card?.dataset.target !== id) return;
+        const node = origin === "editor" ? card :
+          [...workspace.current?.querySelectorAll<HTMLElement>(".editor-shell [data-revision]") ?? []]
+            .find(element => element.dataset.revision === id);
+        node?.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+          block: "nearest", inline: "nearest" });
+      });
+    });
   }
 
   const conflicted = Boolean(humanView?.conflicts.length || projection?.failedIds.length);
@@ -294,6 +309,7 @@ function App() {
       id, author: "human", kind: "comment", anchor, originalText: anchor.exact, proposedText: "", status: "pending",
       createdAt: new Date().toISOString(),
     }] });
+    newComment.current = id;
     setSelected(id);
     requestAnimationFrame(() => requestAnimationFrame(() => {
       if (document.activeElement !== document.body) return;
@@ -384,6 +400,41 @@ function App() {
   }
 
   const active = hovered ?? selected;
+  function cardProps(id: string) {
+    return {
+      "data-target": id, "data-expanded": selected === id,
+      onMouseEnter: () => setHovered(id), onMouseLeave: () => setHovered(null),
+      onClick: (event: React.MouseEvent) => {
+        if (!(event.target as Element).closest("button, textarea, input")) highlight(id, "panel");
+      },
+    };
+  }
+
+  function workspaceKey(event: React.KeyboardEvent) {
+    if (event.nativeEvent.isComposing) return;
+    const input = event.target as HTMLElement;
+    const cancel = event.key === "Escape";
+    const confirm = (event.metaKey || event.ctrlKey) && event.key === "Enter";
+    if (confirm && input.closest(".rejection-form")) {
+      event.preventDefault();
+      input.closest("form")?.requestSubmit();
+    } else if (!cancel && !(confirm && input.matches("textarea[data-note]"))) return;
+    event.preventDefault();
+    if (cancel && input instanceof HTMLTextAreaElement && input.dataset.note === newComment.current && !input.value.trim()) {
+      removeHumanItem(input.dataset.note);
+    }
+    newComment.current = null;
+    setSelected(null);
+    setHovered(null);
+    if (cancel) {
+      setRejecting(null);
+      setEditingRejection(null);
+    }
+    const article = workspace.current?.querySelector<HTMLElement>(".article");
+    article?.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    if (selection?.rangeCount && article?.contains(selection.anchorNode)) selection.collapseToEnd();
+  }
   const aiGroups = useMemo(() => {
     const groupedItems = new Map<string, RevisionItem[]>();
     for (const item of aiItems) {
@@ -428,18 +479,19 @@ function App() {
 
   const humanCard = (item: RevisionItem) => <section key={item.id} className={"reason-card human-card" + (active === item.id ? " focused" : "")}
     data-reason-tone="human"
-    data-target={item.id} onMouseEnter={() => setHovered(item.id)} onMouseLeave={() => setHovered(null)}>
+    {...cardProps(item.id)}>
     <div className="human-card-heading">
-      <button className="locate-human" type="button" onClick={() => highlight(item.id, "panel")}>
+      <button className="locate-human" type="button" aria-expanded={selected === item.id} onClick={() => highlight(item.id, "panel")}>
         {item.kind === "comment" ? <MessageSquare size={14} /> : <PenLine size={14} />}
-        {kindLabels[item.kind]} <ChevronRight size={13} />
+        {summaries.get(item.id) ?? kindLabels[item.kind]} <ChevronRight size={13} />
       </button>
       {!historical && <button className="card-remove" type="button" disabled={draftLocked} onClick={() => removeHumanItem(item.id)}>
         {item.kind === "comment" ? "删除" : "撤销"}
       </button>}
     </div>
     <p className="excerpt">{item.kind === "comment" ? item.originalText : item.proposedText || item.originalText}</p>
-    <textarea data-note={item.id} rows={1} placeholder="理由（选填）" aria-label={"填写" + kindLabels[item.kind] + "理由"} value={item.note ?? ""}
+    <textarea data-note={item.id} rows={1} placeholder={historical || draftLocked ? "" : selected === item.id ? "理由（选填）" : "添加理由…"}
+      onFocus={() => setSelected(item.id)} aria-keyshortcuts="Meta+Enter Escape" aria-label={"填写" + kindLabels[item.kind] + "理由"} value={item.note ?? ""}
       readOnly={historical || draftLocked}
       onChange={(event) => changeDraft({ items: draft.items.map((candidate) => candidate.id === item.id ? { ...candidate, note: event.target.value } : candidate) })} />
   </section>;
@@ -448,6 +500,8 @@ function App() {
     <header className={"title-bar" + (query.get("platform") === "darwin" ? " mac" : "")}>
       <span className="app-symbol"><FileText size={15} strokeWidth={2} /></span>
       <span>AI协作文档</span>
+      <span className="title-spacer" />
+      <span className="save-state" role="status">{status}</span>
       <button className="theme-toggle" type="button" title={themeAction} aria-label={themeAction} onClick={toggleTheme}>
         {theme === "dark" ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
       </button>
@@ -493,14 +547,16 @@ function App() {
       {inboxQueued > 0 && <div>{inboxQueued} 份新一轮建议正在排队。{reviewingAi ? "请先审完当前建议。" : "提交拒绝反馈后继续。"}</div>}
       {inboxConflicts > 0 && <div>{inboxConflicts} 条 AI 建议与当前文档版本不一致。草稿已保留，可请 AI 基于当前版本重新提交。</div>}
     </div>}
-    {session ? <div className="workspace" ref={workspace}>
+    {session ? <div className="workspace" ref={workspace} onKeyDown={workspaceKey}>
       <DocEditor key={editorKey} base={base} markdown={clean ? cleanMarkdown : humanView?.display ?? base}
         items={clean ? noItems : shown} groups={groups} humanView={humanView} feedbackAnchors={feedbackAnchors}
-        editable={canEdit && !conflicted} preview={clean || historical} finishInput={finishInput} onError={showError} active={active} linked={linked} onHover={setHovered} onFocus={(id) => highlight(id, "editor")}
+        editable={canEdit && !conflicted} preview={clean || historical} finishInput={finishInput} onError={showError} active={active} linked={linked} onHover={setHovered} onFocus={(id) => id ? highlight(id, "editor") : setSelected(null)}
+        onSummaries={(next) => setSummaries(old => old.size === next.size &&
+          [...next].every(([id, label]) => old.get(id) === label) ? old : next)}
         onChange={(items) => changeDraft({ items })} onComment={comment} />
       <aside className="reason-panel" aria-labelledby="reasons-heading">
         <div className="panel-title">
-          {displayMode === "ai" ? <Sparkles size={23} /> : <MessageSquare size={22} />}
+          {displayMode === "ai" ? <Sparkles size={17} /> : <MessageSquare size={16} />}
           <h2 id="reasons-heading">{displayMode === "ai" ? (showHuman ? "修订与理由" : "AI 修订原因") : "人工修订与理由"}</h2>
           {historical && <span className="version-status">{snapshot?.label} 只读</span>}
           {displayMode === "human" && !historical && <span className="panel-count">{humanItems.length} 处</span>}
@@ -513,15 +569,14 @@ function App() {
             const siblings = (group && aiGroups.get(group.id)) ?? [item];
             const multiple = siblings.length > 1;
             const emphasis = active === item.id ? " focused" : linked.has(item.id) ? " linked" : "";
-            return <section key={item.id} data-target={item.id} data-group={group?.id}
-              className={"reason-card ai-card" + emphasis} data-reason-tone={group?.color ?? "human"}
-              onMouseEnter={() => setHovered(item.id)} onMouseLeave={() => setHovered(null)}>
-              <button type="button" className="reason-heading" onClick={() => highlight(item.id, "panel")}>
+            return <section key={item.id} {...cardProps(item.id)} data-group={group?.id}
+              className={"reason-card ai-card" + emphasis} data-reason-tone={group?.color ?? "human"}>
+              <button type="button" className="reason-heading" aria-expanded={selected === item.id} onClick={() => highlight(item.id, "panel")}>
                 {group && <span className="reason-letter">{group.label}</span>}
                 <span className="reason-title">{group ? group.title || "原因 " + group.label : kindLabels[item.kind]}</span>
                 {!historical && multiple && <span className="reason-count">{siblings.indexOf(item) + 1}/{siblings.length}</span>}
               </button>
-              {(!group?.reason || historical || clean) && <p className="ai-excerpt">{item.proposedText || item.originalText}</p>}
+              <p className="ai-excerpt">{summaries.get(item.id) ?? (item.proposedText || item.originalText)}</p>
               {(group?.reason || item.note) && <p className="reason-copy">{group?.reason || item.note}</p>}
               {group?.humanFeedback && <div className="human-feedback" data-status={group.humanFeedback.status}>
                 {group.humanFeedback.status === "accepted" ? <Check size={14} /> : <MessageSquare size={13} />}
@@ -542,15 +597,14 @@ function App() {
             </section>;
           })}
           {showHuman && <>
-            {!historical && draft.rejections.map((rejection) => <article key={rejection.id} data-target={rejection.id}
+            {!historical && draft.rejections.map((rejection) => <article key={rejection.id} {...cardProps(rejection.id)}
               data-reason-tone="rejection"
-              className={"reason-card rejected-card" + (active === rejection.id ? " focused" : "")}
-              onMouseEnter={() => setHovered(rejection.id)} onMouseLeave={() => setHovered(null)}>
+              className={"reason-card rejected-card" + (active === rejection.id ? " focused" : "")}>
                 <h3>{feedbackAnchors.some(({ id }) => id === rejection.id)
                   ? <button className="locate-human" type="button" onClick={() => highlight(rejection.id, "panel")}>
                     <MessageSquare size={14} />拒绝反馈 <ChevronRight size={13} />
                   </button>
-                  : "拒绝反馈"}</h3>
+                  : <button className="locate-human" type="button" onClick={() => setSelected(rejection.id)}>拒绝反馈</button>}</h3>
                 <p className="excerpt">{rejection.proposedText || rejection.originalText}</p>
                 {editingRejection?.id === rejection.id ? <form className="rejection-form" onSubmit={(event) => {
                   event.preventDefault();
@@ -588,9 +642,9 @@ function App() {
       <button type="button" className="primary" onClick={() => void openFile()}><FolderOpen size={17} />打开本地 Markdown</button>
       <span><Unplug size={15} />可离线修订，也可从 AI 会话打开文档。</span>
     </div>}
-    {(status || feedback) && <div className={"toast" + (feedback ? " error" : "")} role={feedback ? "alert" : "status"}>
-      {feedback || status}
-      {feedback && <button type="button" onClick={() => setFeedback("")} aria-label="关闭提示">×</button>}
+    {feedback && <div className="toast error" role="alert">
+      {feedback}
+      <button type="button" onClick={() => setFeedback("")} aria-label="关闭提示">×</button>
     </div>}
   </main>;
 }

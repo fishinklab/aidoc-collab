@@ -63,3 +63,11 @@ test("卡片依锚点排序、碰撞留 12px、无锚点卡片排在末尾", () 
     { target: "unlocated", top: 212, bottom: 242 },
   ]);
 });
+
+test("聚焦卡向两侧避让，输入增高时锚点不动，受正文底边约束", () => {
+  const cards = [200, 210, 225, 580].map((anchorTop, i) => ({ target: String(i), anchorTop, height: 60 }));
+  assert.deepEqual(placeCards(cards, "1", 600).map(p => p.top), [138, 210, 282, 540]);
+  cards[1].height = 150;
+  assert.deepEqual(placeCards(cards, "1", 600).map(p => p.top), [138, 210, 372, 540]);
+  assert.deepEqual(placeCards(cards, "2", 200).map(p => p.top), [0, 72, 234, 306]);
+});

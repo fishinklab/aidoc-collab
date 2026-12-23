@@ -72,6 +72,33 @@ async function close({ electron, bridgePath, scratch }) {
   }
 }
 
+async function verifyCommentInteraction(page) {
+  const article = page.locator(".article");
+  const first = article.locator("p").first();
+  const { x, y, height } = await first.boundingBox();
+  await page.mouse.move(x + 2, y + height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x + 132, y + height / 2, { steps: 8 });
+  assert.equal(await page.locator(".selection-comment").count(), 0, "拖选期间应隐藏批注入口");
+  await page.mouse.up();
+  const button = page.locator(".selection-comment");
+  await button.waitFor();
+  const bounds = await button.boundingBox();
+  const body = await article.boundingBox();
+  const center = await page.evaluate(() => {
+    const line = getSelection().getRangeAt(0).getClientRects()[0];
+    return (line.top + line.bottom) / 2;
+  });
+  assert.ok(bounds.x >= body.x + body.width && bounds.width >= 32 && bounds.height >= 32);
+  assert.ok(Math.abs(bounds.y + bounds.height / 2 - center) < 1);
+  await page.keyboard.press("ControlOrMeta+Alt+m");
+  const note = page.locator(".human-card textarea:focus");
+  await note.waitFor();
+  await note.press("Escape");
+  await article.and(page.locator(":focus")).waitFor();
+  assert.equal(await page.locator(".human-card, .selection-comment").count(), 0);
+}
+
 async function verifyBridge(theme) {
   const running = await launch(undefined, theme);
   const { page, scratch, discovery } = running;
@@ -135,6 +162,7 @@ async function verifyBridge(theme) {
     await page.getByRole("button", { name: "保存", exact: true }).click();
     await connected.waitFor();
     assert.equal(await page.locator(".article ul, .article blockquote").count(), 2);
+    await verifyCommentInteraction(page);
     await selectText(page, "第一句可以写得更直接。");
     await page.keyboard.insertText("开门见山。");
     await page.locator(".article .revision.added").filter({ hasText: "开门见山" }).waitFor();
@@ -145,6 +173,9 @@ async function verifyBridge(theme) {
     assert.equal(await page.getByRole("checkbox").count(), 0);
     await page.getByRole("textbox", { name: "填写改字理由" }).fill("把要说的事提前。");
     await page.getByRole("textbox", { name: "填写纯批注理由" }).fill("这里保持原样。");
+    await page.keyboard.press("ControlOrMeta+Enter");
+    await page.locator(".article:focus").waitFor();
+    assert.equal(await page.locator(".toast, .reason-card[data-expanded=true]").count(), 0);
     assert.equal(await page.getByRole("textbox", { name: "给 AI 留言" }).count(), 0);
     const submit = page.getByRole("button", { name: "提交给 AI (2)", exact: true });
     assert.equal(await submit.count(), 1);
@@ -192,6 +223,7 @@ async function verifyBridge(theme) {
     await page.getByLabel("版本历史").selectOption("v1");
     await page.getByText("v1 只读", { exact: true }).waitFor();
     await page.getByLabel("版本历史").selectOption("");
+    await page.locator('.ai-card').first().locator(".reason-heading").click();
     await page.getByRole("button", { name: "采纳", exact: true }).first().click();
     await page.getByText("已采纳修订", { exact: true }).waitFor();
     assert.match(await readFile(filePath, "utf8"), /先讲结论。第二句保留为批注。/u);
@@ -219,6 +251,7 @@ async function verifyBridge(theme) {
         originalText, anchor: createQuoteAnchor(finalMarkdown, start, start + originalText.length),
       }],
     });
+    await page.locator('.ai-card').first().locator(".reason-heading").click();
     await page.getByRole("button", { name: "拒绝", exact: true }).click();
     await page.getByRole("textbox", { name: "拒绝理由" }).press("Enter");
     await page.getByText("已拒绝修订", { exact: true }).waitFor();
@@ -298,27 +331,60 @@ async function verifyToolbarLabels(page) {
 
 async function assertReadable(locator, surface = locator, pseudo = null) {
   function luminance(rgb) {
-    const channels = rgb.match(/\d+/g).slice(0, 3).map((channel) => {
-      const fraction = Number(channel) / 255;
+    const channels = rgb.map(channel => {
+      const fraction = channel / 255;
       return fraction <= 0.04045 ? fraction / 12.92 : ((fraction + 0.055) / 1.055) ** 2.4;
     });
     return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
   }
-  const ink = await locator.evaluate((node, pseudo) => getComputedStyle(node, pseudo).color, pseudo);
-  const fill = await surface.evaluate((node) => getComputedStyle(node).backgroundColor);
+  const foreground = await locator.evaluate((node, pseudo) => getComputedStyle(node, pseudo).color, pseudo);
+  // 浏览器解析 color-mix()，并将透明层叠在实际祖先背景上。
+  const [ink, fill] = await surface.evaluate((node, foreground) => {
+    const ctx = document.createElement("canvas").getContext("2d");
+    const layers = [];
+    for (let parent = node; parent; parent = parent.parentElement) layers.unshift(getComputedStyle(parent).backgroundColor);
+    function paint(color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+    }
+    const rgb = () => Array.from(ctx.getImageData(0, 0, 1, 1).data).slice(0, 3);
+    layers.forEach(paint);
+    const background = rgb();
+    paint(foreground);
+    return [rgb(), background];
+  }, foreground);
   const colors = [luminance(ink), luminance(fill)].sort((left, right) => right - left);
   const ratio = (colors[0] + 0.05) / (colors[1] + 0.05);
   assert.ok(ratio >= 4.5, locator + " 对比度 " + ratio.toFixed(2) + "（" + ink + " / " + fill + "）");
 }
 
+async function retina(page, height) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 1440, height, deviceScaleFactor: 2, mobile: false,
+  });
+  await page.evaluate(() => document.fonts.ready);
+  assert.equal(await page.evaluate(() => devicePixelRatio), 2);
+  return async (name) => {
+    await page.evaluate(() => Promise.all(document.getAnimations().map(a => a.finished.catch(() => {}))));
+    const { data } = await cdp.send("Page.captureScreenshot", {
+      format: "png", captureBeyondViewport: true, clip: { x: 0, y: 0, width: 1440, height, scale: 1 },
+    });
+    const png = Buffer.from(data, "base64");
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [2880, height * 2]);
+    await writeFile(join(screenshotDir, name), png);
+  };
+}
+
 async function screenshots(theme, aiName, humanName) {
   const ai = await launch("ai", theme);
   try {
-    await ai.page.setViewportSize({ width: 1440, height: 960 });
+    const capture = await retina(ai.page, 960);
     await ai.page.getByRole("heading", { name: "AI 修订原因" }).waitFor();
     const a1 = ai.page.locator('.ai-card[data-target="ai-1"]');
     const a2 = ai.page.locator('.ai-card[data-target="ai-3"]');
     const b = ai.page.locator('.ai-card[data-target="ai-2"]');
+    await b.locator(".reason-heading").click();
     await b.getByRole("button", { name: "拒绝", exact: true }).click();
     await b.getByRole("textbox", { name: "拒绝理由" }).waitFor();
     await ai.page.locator(".workspace").evaluate((stage) => { stage.scrollTop = 0; });
@@ -336,25 +402,25 @@ async function screenshots(theme, aiName, humanName) {
     ], { exact: true });
     await verifyToolbarLabels(ai.page);
     await verifyArticleFits(ai.page);
-    if (theme === "light") {
-      await assertReadable(ai.page.locator(".article .revision.removed").first());
-      await assertReadable(ai.page.locator(".article .revision.added").first());
-      await assertReadable(ai.page.locator('.article [data-revision="ai-1"] .revision-badge'));
-      await assertReadable(a1.locator(".reason-letter"));
-      await assertReadable(b.locator(".reason-letter"));
-      const reason = b.getByRole("textbox", { name: "拒绝理由" });
-      await assertReadable(reason, reason, "::placeholder");
-      await assertReadable(b.getByRole("button", { name: "确认拒绝" }));
-    }
-    await ai.page.screenshot({ path: join(screenshotDir, aiName) });
+    await assertReadable(ai.page.locator(".article .revision.removed").first());
+    await assertReadable(ai.page.locator(".article .revision.added").first());
+    await assertReadable(ai.page.locator('.article [data-revision="ai-1"] .revision-badge'));
+    await assertReadable(a1.locator(".reason-letter"));
+    await assertReadable(b.locator(".reason-letter"));
+    const reason = b.getByRole("textbox", { name: "拒绝理由" });
+    await assertReadable(reason, reason, "::placeholder");
+    await assertReadable(b.getByRole("button", { name: "确认拒绝" }));
+    await capture(aiName);
   } finally { await close(ai); }
 
   const human = await launch("human", theme);
   try {
-    await human.page.setViewportSize({ width: 1440, height: 960 });
+    const capture = await retina(human.page, 960);
     await human.page.getByRole("textbox", { name: "填写改字理由" }).waitFor();
     await human.page.getByRole("heading", { name: "拒绝反馈" }).waitFor();
+    await human.page.locator('.human-card[data-target="human-1"] .locate-human').click();
     assert.equal(await human.page.getByRole("button", { name: "撤销", exact: true }).count(), 1);
+    await human.page.locator('.human-card[data-target="human-2"] .locate-human').click();
     assert.equal(await human.page.getByRole("button", { name: "删除", exact: true }).count(), 1);
     assert.equal(await human.page.getByRole("checkbox").count(), 0);
     assert.equal(await human.page.getByRole("button", { name: "提交给 AI (3)" }).isEnabled(), true);
@@ -365,20 +431,19 @@ async function screenshots(theme, aiName, humanName) {
       ["human-2", '.article .revision.commented[data-revision="human-2"]'],
       ["demo-rejection", '.article .rejected-anchor[data-revision="demo-rejection"]'],
     ], { exact: true });
+    await human.page.locator('.human-card[data-target="human-1"] .locate-human').click();
     await human.page.locator(theme === "light"
       ? '.article .revision.added[data-revision="human-1"]'
       : '.article [data-revision="human-1"] .revision.removed').hover();
     await human.page.locator('.human-card.focused[data-target="human-1"]').waitFor();
-    if (theme === "light") {
-      await human.page.locator(".revision-outlines > span").first().waitFor();
-      await assertReadable(human.page.locator(".article .revision.commented"));
-      await assertReadable(human.page.locator(".article .rejected-anchor"));
-      const notes = human.page.getByRole("textbox", { name: "填写改字理由" });
-      await assertReadable(notes);
-    }
+    await human.page.locator(".revision-outlines > span").first().waitFor();
+    await assertReadable(human.page.locator(".article .revision.commented"));
+    await assertReadable(human.page.locator(".article .rejected-anchor"));
+    const notes = human.page.getByRole("textbox", { name: "填写改字理由" });
+    await assertReadable(notes);
     await verifyToolbarLabels(human.page);
     await verifyArticleFits(human.page);
-    await human.page.screenshot({ path: join(screenshotDir, humanName) });
+    await capture(humanName);
   } finally { await close(human); }
 }
 

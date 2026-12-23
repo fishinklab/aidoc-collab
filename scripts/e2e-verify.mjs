@@ -258,6 +258,7 @@ test("真实桌面端与 MCP stdio 完成两轮审阅和定稿", testOptions(50_
       assert.equal(second.versionId, "v4");
       await page.locator('.ai-card[data-target="c1"]').getByText(feedback.message, { exact: true }).waitFor();
       await page.getByText("等待 AI 回复中…", { exact: true }).waitFor({ state: "hidden" });
+      await page.locator('.ai-card[data-target="c2"] .reason-heading').click();
       await page.locator('.ai-card[data-target="c2"]').getByRole("button", { name: "整组采纳", exact: true }).click();
       await page.getByText("已采纳修订", { exact: true }).waitFor();
       const finalMarkdown = markdown.replace(originalLead, edited).replace(aside, "你会怎么判断？");
@@ -706,6 +707,7 @@ test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点�
       await assertRail(page, aiAnchors);
       const b = page.locator('.reason-card[data-target="anchor-B"]');
       const beforeExpansion = (await b.boundingBox()).y;
+      await page.locator('.ai-card[data-target="anchor-A"] .reason-heading').click();
       await page.locator('.reason-card[data-target="anchor-A"]').getByRole("button", { name: "拒绝", exact: true }).click();
       await page.getByRole("textbox", { name: "拒绝理由" }).waitFor();
       await assertRail(page, aiAnchors);
@@ -745,7 +747,12 @@ test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点�
       const article = page.locator(".article");
       const workspace = page.locator(".workspace");
       const stageTop = await workspace.evaluate((stage) => stage.getBoundingClientRect().top);
+      // 上一张会收起。让目标本身也有长理由，展开后仍需共享滚动才能看完整张卡。
+      await preserved.getByRole("textbox").fill(Array(10).fill("核对展开后的理由。").join("\n"));
+      await first.locator(".locate-human").click();
       await first.getByRole("textbox").fill(Array.from({ length: 17 }, () => "多行理由验证扩展。").join("\n"));
+      await page.waitForFunction(() => document.querySelector(".human-card[data-expanded=true] textarea")?.offsetHeight > 350);
+      await page.waitForFunction(() => !document.querySelector(".reason-rail").getAnimations({ subtree: true }).length);
       await workspace.evaluate((stage) => { stage.scrollTop = 0; });
       const originalTop = (await mark.boundingBox()).y;
       assert.ok(originalTop > stageTop && originalTop < 565, "点击前批注原文应在视口内");
@@ -765,12 +772,14 @@ test("编辑与卡片共享滚动，删除批注和撤销改字后保持锚点�
 
       const deleted = edits.filter({ hasText: aside });
       const deletedId = await deleted.getAttribute("data-target");
+      await deleted.locator(".locate-human").click();
       await deleted.getByRole("button", { name: "删除", exact: true }).click();
       await page.getByRole("button", { name: "提交给 AI (3)", exact: true }).waitFor();
       assert.equal(await page.locator(`.article [data-revision="${deletedId}"]`).count(), 0);
       assert.match(await article.innerText(), new RegExp(aside, "u"));
 
       const undoneId = await first.getAttribute("data-target");
+      await first.locator(".locate-human").click();
       await first.getByRole("button", { name: "撤销", exact: true }).click();
       await page.getByRole("button", { name: "提交给 AI (2)", exact: true }).waitFor();
       await page.getByText("草稿已保存", { exact: true }).waitFor();
@@ -825,9 +834,11 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
       await page.getByText("待审 AI 建议 · 3 处", { exact: true }).waitFor();
       assert.equal(await page.locator(".article").getAttribute("contenteditable"), "false");
       const first = page.locator('.ai-card[data-target="review-1"]');
+      await first.locator(".reason-heading").click();
       await first.getByRole("button", { name: "采纳", exact: true }).click();
       await page.getByText("待审 AI 建议 · 2 处", { exact: true }).waitFor();
       const second = page.locator('.ai-card[data-target="review-2"]');
+      await second.locator(".reason-heading").click();
       await second.getByRole("button", { name: "拒绝", exact: true }).click();
       await second.getByRole("textbox", { name: "拒绝理由" }).fill(originalReason);
       await second.getByRole("textbox", { name: "拒绝理由" }).press("Enter");
@@ -846,6 +857,7 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
       await call(client, "start_review", { filePath });
       await page.getByText("待审 AI 建议 · 1 处", { exact: true }).waitFor();
       await page.getByRole("button", { name: "已连 AI", exact: true }).waitFor();
+      await page.locator(".ai-card .reason-heading").click();
       await page.getByRole("button", { name: "拒绝", exact: true }).click();
       await page.getByRole("button", { name: "取消", exact: true }).click();
       await page.getByRole("button", { name: "拒绝", exact: true }).click();
@@ -857,6 +869,7 @@ test("模型 C 在关窗退出后恢复审阅，纯拒绝反馈可回传，人�
       await page.locator(".article .rejected-anchor").hover();
       await feedbackCard.and(page.locator(".focused")).waitFor();
       assert.equal(await page.locator(".article").getAttribute("contenteditable"), "true");
+      await feedbackCard.locator(".locate-human").click();
       await page.getByRole("button", { name: "编辑理由", exact: true }).click();
       await page.getByRole("textbox", { name: "编辑拒绝理由" }).fill(updatedReason);
       await page.getByRole("button", { name: "保存理由", exact: true }).click();
@@ -913,6 +926,7 @@ test("整组拒绝只处理组内待审项并逐条保存理由，组外建议�
       const a1 = page.locator('.ai-card[data-target="a1"]');
       const a2 = page.locator('.ai-card[data-target="a2"]');
       const b = page.locator('.ai-card[data-target="b1"]');
+      await a2.locator(".reason-heading").click();
       await a2.getByRole("button", { name: "整组拒绝", exact: true }).click();
       const box = a2.getByRole("textbox", { name: "拒绝理由" });
       await box.waitFor();
@@ -930,6 +944,7 @@ test("整组拒绝只处理组内待审项并逐条保存理由，组外建议�
         ["a1", reason], ["a2", reason],
       ]);
       assert.equal(await readFile(filePath, "utf8"), markdown);
+      await b.locator(".reason-heading").click();
       await b.getByRole("button", { name: "采纳", exact: true }).click();
       await page.getByRole("heading", { name: "人工修订与理由" }).waitFor();
       assert.equal(await readFile(filePath, "utf8"), markdown.replace(aside, "你会怎么想？"));
@@ -1033,7 +1048,10 @@ test("原位修订：中文网址、跨三段删除、纯净稿和历史切换�
     await page.locator(".human-card").waitFor();
     assert.equal(await page.locator(".human-card").count(), 1);
     assert.equal(await article.locator(".revision-badge").count(), 1);
+    assert.equal(await article.locator(":scope > p.block-removal").count(), 3);
+    assert.match(await page.locator(".human-card .locate-human").textContent(), /删除 3 段 · 15 字/u);
     const removed = article.locator(":scope > p .revision.removed");
+    assert.ok(await removed.evaluateAll(nodes => nodes.every(n => getComputedStyle(n).textDecorationLine === "none")));
     assert.deepEqual(await removed.allTextContents(), rows);
     assert.equal(new Set(await removed.evaluateAll(nodes => nodes.map(node => node.dataset.revision))).size, 1);
     assert.equal(await article.locator("h2 .revision, .revision-widget .removed").count(), 0);
