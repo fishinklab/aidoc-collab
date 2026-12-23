@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  applyAcceptedRevisions, createQuoteAnchor, pushVersionSnapshot,
+  applyAcceptedRevisions, createUniqueAnchor, pushVersionSnapshot,
 } from "@aidoc-collab/shared";
 import type { ReasonGroup, RejectedSuggestionFeedback, RevisionItem } from "@aidoc-collab/shared";
 import {
@@ -14,7 +14,7 @@ import type { SubmissionPhase } from "../electron/review-state";
 import { demoSession } from "./demo";
 import { DocEditor } from "./DocEditor";
 import { useAnchoredCards } from "./anchored-cards";
-import { humanWorking, individualHumanItems, revisionRange, scanChanges } from "./revisions";
+import { humanWorking, individualHumanItems, revisionRange } from "./revisions";
 import type { Range } from "./revisions";
 import { T3Binding } from "./T3Binding";
 
@@ -79,6 +79,8 @@ function App() {
   const fileStates = useRef(new Map<string, DesktopSession>());
   const pending = useRef(new Map<string, Draft>());
   const saving = useRef(Promise.resolve());
+  const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const finishInput = useRef<(() => void) | undefined>(undefined);
   const closing = useRef(false);
   const workspace = useRef<HTMLDivElement>(null);
   const rail = useRef<HTMLDivElement>(null);
@@ -88,7 +90,8 @@ function App() {
   useLayoutEffect(() => {
     workspace.current?.scrollTo({ top: 0 });
   }, [documentPath]);
-  useAnchoredCards(workspace, rail, documentPath);
+  const editorKey = JSON.stringify([documentPath, session?.review.currentVersionId]);
+  useAnchoredCards(workspace, rail, editorKey);
 
   function storeSession(next: DesktopSession | null) {
     if (next) fileStates.current.set(next.review.documentPath, next);
@@ -97,6 +100,7 @@ function App() {
   }
 
   function activate(next: DesktopSession, submitted = false) {
+    finishInput.current?.();
     const previous = sessionRef.current;
     const switched = previous?.review.documentPath !== next.review.documentPath;
     const known = fileStates.current.get(next.review.documentPath);
@@ -156,6 +160,7 @@ function App() {
       if (!received && existing) activate(existing);
     }).catch(showError);
     function saveBeforeClose(event: BeforeUnloadEvent) {
+      finishInput.current?.();
       if (!pending.current.size) return;
       event.preventDefault();
       event.returnValue = false;
@@ -176,6 +181,8 @@ function App() {
   }, [api]);
 
   function flush(path: string) {
+    clearTimeout(timers.current.get(path));
+    timers.current.delete(path);
     const task = saving.current.then(async () => {
       const data = pending.current.get(path);
       const known = fileStates.current.get(path);
@@ -208,12 +215,14 @@ function App() {
     const filePath = current.review.documentPath;
     pending.current.set(filePath, { ...next, base: baseOf(current) });
     setStatus("正在保存…");
-    void flush(filePath).catch(showError);
+    clearTimeout(timers.current.get(filePath));
+    timers.current.set(filePath, setTimeout(() => void flush(filePath).catch(showError), 300));
   }
 
   async function openFile() {
     if (!api) { setFeedback("请在桌面应用中打开本地文件"); return; }
     try {
+      finishInput.current?.();
       if (session) await flush(session.review.documentPath);
       await api.openFile();
     } catch (error) { showError(error); }
@@ -251,11 +260,12 @@ function App() {
     const rejected = review?.versions.findLast(({ items }) => items.some(({ id, status }) => id === feedback.itemId && status === "rejected"))
       ?.items.find(({ id }) => id === feedback.itemId);
     const range = rejected && revisionRange(base, rejected);
-    return range ? [{ id: feedback.id, range: humanView.toWorking(range) }] : [];
+    return range ? [{ id: feedback.id, range: humanView.toDisplay(range) }] : [];
   }) : [], [base, clean, draft.rejections, historical, humanView, review?.versions]);
-  const cleanMarkdown = displayMode === "ai"
-    ? applyAcceptedRevisions(base, aiItems.filter(({ status }) => status !== "rejected").map((item) => ({ ...item, status: "accepted" }))).markdown
-    : humanView?.markdown ?? base;
+  const projection = displayMode === "ai"
+    ? applyAcceptedRevisions(base, aiItems.filter(({ status }) => status !== "rejected").map((item) => ({ ...item, status: "accepted" })))
+    : undefined;
+  const cleanMarkdown = projection?.markdown ?? humanView?.markdown ?? base;
 
   function highlight(id: string, origin: "editor" | "panel") {
     setSelected(id);
@@ -265,9 +275,10 @@ function App() {
     node?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
   }
 
-  function edit(markdown: string) {
-    changeDraft({ items: scanChanges(base, markdown, draft.items) });
-  }
+  const conflicted = Boolean(humanView?.conflicts.length || projection?.failedIds.length);
+  useEffect(() => {
+    if (conflicted) setFeedback("修订无法准确定位，请核对原文并撤销冲突项后再提交。");
+  }, [conflicted]);
 
   function removeHumanItem(id: string) {
     changeDraft({ items: draft.items.filter((item) => item.id !== id) });
@@ -278,7 +289,7 @@ function App() {
   function comment(range: Range) {
     if (range.start === range.end) { setFeedback("请划选基准原文中的文字来添加批注"); return; }
     const id = "human-" + crypto.randomUUID();
-    const anchor = createQuoteAnchor(base, range.start, range.end);
+    const anchor = createUniqueAnchor(base, range.start, range.end);
     changeDraft({ items: [...draft.items, {
       id, author: "human", kind: "comment", anchor, originalText: anchor.exact, proposedText: "", status: "pending",
       createdAt: new Date().toISOString(),
@@ -333,6 +344,7 @@ function App() {
   async function submit() {
     if (!session || historical || !toSubmit || draftLocked) return;
     const path = session.review.documentPath;
+    finishInput.current?.();
     setSubmissionPhase("submitting");
     setFeedback("");
     try {
@@ -448,6 +460,7 @@ function App() {
       <label className="control select-control version-control">
         <GitBranch size={16} />
         <select value={versionId} aria-label="版本历史" disabled={!review} onChange={(event) => {
+          finishInput.current?.();
           setVersionId(event.target.value);
           setSelected(null);
           setHovered(null);
@@ -461,7 +474,7 @@ function App() {
         </select>
         <ChevronDown size={14} />
       </label>
-      <button type="button" className="control view-control" aria-pressed={clean} disabled={!session} onClick={() => setClean(!clean)}>
+      <button type="button" className="control view-control" aria-pressed={clean} disabled={!session} onClick={() => { finishInput.current?.(); setClean(!clean); }}>
         <Eye size={18} />纯净预览
       </button>
       <div className="toolbar-spacer" />
@@ -470,7 +483,7 @@ function App() {
       </span>}
       <T3Binding key={realPath} api={api} filePath={realPath} waiting={Boolean(session?.waitId)} />
       {waitingAi && <button type="button" className="secondary" onClick={continueEditing}>继续编辑</button>}
-      {session && !waitingAi && <button type="button" className="primary main-action" disabled={draftLocked || historical || !(reviewingAi ? pendingAi.length : toSubmit)}
+      {session && !waitingAi && <button type="button" className="primary main-action" disabled={draftLocked || historical || conflicted || !(reviewingAi ? pendingAi.length : toSubmit)}
         onClick={() => void (reviewingAi ? decide(pendingAi.map(({ id }) => id), "accepted") : submit())}>
         {reviewingAi ? <Check size={17} /> : <Send size={15} />}
         {reviewingAi ? "全部采纳" : "提交给 AI (" + toSubmit + ")"}
@@ -481,10 +494,10 @@ function App() {
       {inboxConflicts > 0 && <div>{inboxConflicts} 条 AI 建议与当前文档版本不一致。草稿已保留，可请 AI 基于当前版本重新提交。</div>}
     </div>}
     {session ? <div className="workspace" ref={workspace}>
-      <DocEditor key={review!.documentPath} base={base} markdown={clean ? cleanMarkdown : humanView?.markdown ?? base}
+      <DocEditor key={editorKey} base={base} markdown={clean ? cleanMarkdown : humanView?.display ?? base}
         items={clean ? noItems : shown} groups={groups} humanView={humanView} feedbackAnchors={feedbackAnchors}
-        editable={canEdit} active={active} linked={linked} onHover={setHovered} onFocus={(id) => highlight(id, "editor")}
-        onChange={edit} onComment={comment} />
+        editable={canEdit && !conflicted} preview={clean || historical} finishInput={finishInput} onError={showError} active={active} linked={linked} onHover={setHovered} onFocus={(id) => highlight(id, "editor")}
+        onChange={(items) => changeDraft({ items })} onComment={comment} />
       <aside className="reason-panel" aria-labelledby="reasons-heading">
         <div className="panel-title">
           {displayMode === "ai" ? <Sparkles size={23} /> : <MessageSquare size={22} />}

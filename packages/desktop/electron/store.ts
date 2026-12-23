@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { dirname, extname, isAbsolute } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import {
-  applyAcceptedRevisions, createInitialReviewFile, createQuoteAnchor, createSubmissionRecord,
+  applyAcceptedRevisions, createInitialReviewFile, createUniqueAnchor, createSubmissionRecord,
   getOutboxSubmissionPath, getReviewSidecarPath, hashMarkdown, isChannelId, pushVersionSnapshot, resolveQuoteAnchor,
   summarizeHumanSubmission, validateInboxRequest,
 } from "@aidoc-collab/shared";
@@ -340,7 +340,7 @@ function reanchor(markdown: string, updatedMarkdown: string, item: RevisionItem,
     else if (start < range.end) return item;
     if (target.end <= range.end && (start < range.end || range.start === range.end)) endDelta += shift;
   }
-  return { ...item, anchor: createQuoteAnchor(updatedMarkdown, range.start + delta, range.end + endDelta) };
+  return { ...item, anchor: createUniqueAnchor(updatedMarkdown, range.start + delta, range.end + endDelta) };
 }
 
 export async function decide(review: ReviewDocumentFile, request: ReviewDecision) {

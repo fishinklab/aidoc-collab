@@ -1001,3 +1001,149 @@ test("提交进入临时只读态，继续编辑可解锁，收件箱与重开�
     });
   });
 });
+
+const inspiration = "https://devdojo.com/inspiration";
+const cue = "【画面：（" + inspiration + "/diabrowser），按区块看首屏拼贴】";
+
+test("原位修订：中文网址、跨三段删除、纯净稿和历史切换后一步撤销", testOptions(40_000), async (t) => {
+  const setup = await fixture(t);
+  const { filePath } = setup;
+  const rows = ["第一段原文", "第二段原文", "第三段原文"];
+  const base = [cue, ...rows, "---", "## 02 标题"].join("\n\n");
+  await writeFile(filePath, base);
+  await withDesktop(setup, async (page) => withClient(setup, async (client) => {
+    const start = base.indexOf(rows[0]);
+    const proposed = "（" + inspiration + "）展示站内搜出";
+    await call(client, "start_review", {
+      filePath, groups: [reasonGroup("A", "orange", "网址", "核对边界")],
+      items: [{ ...edit("link-ai", "A", lead, proposed), originalText: rows[0],
+        anchor: createQuoteAnchor(base, start, start + rows[0].length) }],
+    });
+    await page.locator(".article .revision.added a").waitFor();
+    assert.deepEqual(await page.locator(".article a").allTextContents(), [inspiration + "/diabrowser", inspiration]);
+    await page.getByRole("button", { name: "全部拒绝", exact: true }).click();
+    const article = page.locator('.article[contenteditable="true"]');
+    await article.evaluate(node => {
+      node.focus();
+      const [, first, , last] = node.querySelectorAll("p");
+      window.getSelection().setBaseAndExtent(first.firstChild, 0, last.firstChild, last.firstChild.length);
+    });
+    await page.getByRole("button", { name: "仅批注" }).waitFor();
+    await page.keyboard.press("Backspace");
+    await page.locator(".human-card").waitFor();
+    assert.equal(await page.locator(".human-card").count(), 1);
+    assert.equal(await article.locator(".revision-badge").count(), 1);
+    const removed = article.locator(":scope > p .revision.removed");
+    assert.deepEqual(await removed.allTextContents(), rows);
+    assert.equal(new Set(await removed.evaluateAll(nodes => nodes.map(node => node.dataset.revision))).size, 1);
+    assert.equal(await article.locator("h2 .revision, .revision-widget .removed").count(), 0);
+    assert.equal(await article.locator("p + hr + h2").textContent(), "02 标题");
+    const preview = page.getByRole("button", { name: "纯净预览" });
+    await preview.click();
+    assert.deepEqual(await page.locator(".article > p").allTextContents(), [cue]);
+    assert.equal(await page.locator(".article > hr + h2").textContent(), "02 标题");
+    await preview.click();
+    const versions = page.getByLabel("版本历史");
+    await versions.selectOption("v1");
+    assert.equal(await page.locator(".article .removed").count(), 0);
+    await versions.selectOption("");
+    assert.deepEqual(await removed.allTextContents(), rows);
+    await article.focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await page.waitForFunction(() => !document.querySelector(".human-card"));
+    assert.deepEqual(await article.locator(":scope > p").allTextContents(), [cue, ...rows]);
+    assert.equal(await article.evaluate(() => window.getSelection().toString().replace(/\s+/gu, "")), rows.join(""));
+    assert.equal(await readFile(filePath, "utf8"), base);
+  }));
+});
+
+test("原位修订：实时输入与粘贴均截断中文网址，关窗立即落盘", testOptions(35_000), async (t) => {
+  const setup = await fixture(t);
+  const { filePath } = setup;
+  await withDesktop(setup, async (page, electron) => {
+    await withClient(setup, async (client) => {
+      await call(client, "start_review", { filePath });
+      await selectText(page, lead);
+      await page.keyboard.insertText("(" + inspiration + ") 展示站内搜出");
+      await page.locator(".article a").waitFor();
+      assert.deepEqual(await page.locator(".article a").allTextContents(), [inspiration]);
+      await selectText(page, closing);
+      await page.locator(".article").evaluate((node, value) => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain", value);
+        node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+      }, cue);
+      assert.deepEqual(await page.locator(".article a").allTextContents(), [inspiration, inspiration + "/diabrowser"]);
+      await page.locator(".human-card textarea").last().fill("关窗前的最后一次改动");
+      await closeLastWindow(electron, page);
+    });
+  });
+  const saved = await readJson(getReviewSidecarPath(filePath));
+  assert.equal(saved.activeItems.length, 2);
+  assert.equal(saved.activeItems.at(-1).proposedText, cue);
+  assert.equal(saved.activeItems.at(-1).note, "关窗前的最后一次改动");
+});
+
+test("原位修订：拼音组合过程中不落盘，取消无修订，确认后只产生一条", testOptions(35_000), async (t) => {
+  const setup = await fixture(t);
+  const { filePath } = setup;
+  await withDesktop(setup, async (page) => withClient(setup, async (client) => {
+    await call(client, "start_review", { filePath });
+    const cdp = await page.context().newCDPSession(page);
+    const compose = (text) => cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+    await page.locator(".article").evaluate(node => {
+      node.focus();
+      window.getSelection().collapse(node.querySelector("p").firstChild, 2);
+    });
+    const sidecar = getReviewSidecarPath(filePath);
+    const before = await fileSnapshot(sidecar);
+    await compose("pin");
+    await compose("pinyin");
+    await delay(400);
+    assert.equal(await page.locator(".human-card").count(), 0);
+    assert.deepEqual(await fileSnapshot(sidecar), before);
+    await compose("");
+    await page.waitForFunction(() => !document.querySelector(".article").innerText.includes("pinyin"));
+    await delay(80);
+    assert.equal(await page.locator(".human-card").count(), 0);
+    await compose("zhongwen");
+    await cdp.send("Input.insertText", { text: "中文" });
+    await page.locator(".human-card").waitFor();
+    assert.deepEqual(await page.locator(".article .added").allTextContents(), ["中文"]);
+    await page.getByText("草稿已保存", { exact: true }).waitFor();
+    const draft = await readJson(sidecar);
+    assert.deepEqual(draft.activeItems.map(item => item.proposedText), ["中文"]);
+    await page.keyboard.press("ControlOrMeta+z");
+    await page.waitForFunction(() => !document.querySelector(".human-card"));
+    assert.equal(await page.locator(".article p").first().textContent(), lead + aside + closing);
+    await cdp.detach();
+  }));
+});
+
+test("原位修订：逐键输入链接、追加中文、缩短新增，切换文档时保存最后一笔", testOptions(40_000), async (t) => {
+  const setup = await fixture(t);
+  const { directory, filePath } = setup;
+  const other = join(directory, "另一篇.md");
+  await writeFile(other, "另一篇正文");
+  await withDesktop(setup, async (page) => withClient(setup, async (client) => {
+    await call(client, "start_review", { filePath });
+    await page.locator(".article").evaluate(node => {
+      node.focus();
+      window.getSelection().collapse(node.querySelector("p").firstChild, 2);
+    });
+    await page.keyboard.type(inspiration);
+    await page.keyboard.insertText("中文后续");
+    await page.keyboard.press("Backspace");
+    assert.deepEqual(await page.locator(".article a").allTextContents(), [inspiration]);
+    assert.equal(await page.locator(".human-card").count(), 1);
+    await page.locator(".human-card textarea").fill("最后一笔");
+    await call(client, "start_review", { filePath: other });
+    await page.locator(".article p").filter({ hasText: "另一篇正文" }).waitFor();
+    assert.equal(await page.locator(".human-card").count(), 0);
+    await call(client, "start_review", { filePath });
+    await page.locator(".human-card").waitFor();
+    const saved = await readJson(getReviewSidecarPath(filePath));
+    assert.deepEqual(saved.activeItems.map(item => [item.proposedText, item.note]), [[inspiration + "中文后", "最后一笔"]]);
+    assert.deepEqual(await page.locator(".article a").allTextContents(), [inspiration]);
+  }));
+});

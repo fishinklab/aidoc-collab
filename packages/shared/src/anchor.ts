@@ -147,6 +147,13 @@ export function resolveQuoteAnchor(markdown: string, anchor: QuoteAnchor): Resol
   if (anchor.exact && exactCandidates.length === 1) {
     return { ...exactCandidates[0]!, confidence: 1 };
   }
+  // 长上下文用于区分高度重复的原文。仅在原样唯一命中时走快路径，
+  // 模糊匹配仍限制在 64 字，避免编辑距离计算随文档长度膨胀。
+  if (anchor.prefix.length > SIMILARITY_CONTEXT_LIMIT || anchor.suffix.length > SIMILARITY_CONTEXT_LIMIT) {
+    const full = exactCandidates.filter(({ start, end }) =>
+      markdown.slice(0, start).endsWith(anchor.prefix) && markdown.startsWith(anchor.suffix, end));
+    if (full.length === 1) return { ...full[0]!, confidence: 0.98 };
+  }
   const exactMatch = rankCandidates(markdown, anchor, exactCandidates);
   if (exactMatch?.score === 1) return { ...exactMatch.range, confidence: 0.98 };
   if (exactCandidates.length > 1 && !anchor.prefix && !anchor.suffix) return null;
@@ -188,4 +195,16 @@ export function resolveQuoteAnchor(markdown: string, anchor: QuoteAnchor): Resol
     end: normalized.offsets[match.range.end]!,
     confidence: exactCandidates.length > 0 ? 0.72 + 0.26 * match.score : 0.56 + 0.29 * match.score,
   };
+}
+
+// 只为确实有歧义的引用扩大上下文。保留旧格式，旧客户端仍能读写。
+export function createUniqueAnchor(markdown: string, start: number, end: number): QuoteAnchor {
+  let length = DEFAULT_CONTEXT_LENGTH;
+  for (;;) {
+    const anchor = createQuoteAnchor(markdown, start, end, length);
+    const context = anchor.prefix + anchor.exact + anchor.suffix;
+    if (markdown.indexOf(context) === markdown.lastIndexOf(context)) return anchor;
+    if (length >= markdown.length) throw new Error("无法唯一定位修订，请检查重复内容");
+    length *= 2;
+  }
 }
