@@ -18,7 +18,7 @@ const cliPath = fileURLToPath(new URL("../bin/aidoc", import.meta.url));
 
 async function fixture(t: TestContext) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "aidoc-cli-")));
-  t.after(() => rm(directory, { force: true, recursive: true }));
+  t.after(() => rm(directory, { force: true, recursive: true, maxRetries: 30, retryDelay: 100 }));
   const root = join(directory, "项目");
   const filePath = join(root, "原稿 #1.md");
   const discoveryPath = join(directory, "bridge.json");
@@ -107,8 +107,10 @@ test("冷启动进程不继承会话 ID，CLI 退出后启动进程仍继续运�
   await writeFile(launch, `
     import { existsSync } from "node:fs";
     import { copyFile, rename, writeFile } from "node:fs/promises";
+    import { tmpdir } from "node:os";
     import { join } from "node:path";
     import { setTimeout as delay } from "node:timers/promises";
+    process.chdir(tmpdir());
     const directory = process.env.AIDOC_TEST_DIRECTORY;
     await copyFile(join(directory, "mock-bridge.json"), join(directory, "bridge.json"));
     for (let count = 0; count < 100; count++) {
