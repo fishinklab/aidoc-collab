@@ -9,7 +9,7 @@ A local desktop Markdown review editor for iterating on the same clean document 
 Build and run from source:
 
 ```sh
-git clone https://github.com/imfishink/aidoc-collab.git
+git clone https://github.com/fishinklab/aidoc-collab.git
 cd aidoc-collab
 npm ci
 npm run build

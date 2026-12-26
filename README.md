@@ -9,7 +9,7 @@
 当前版本通过源码构建运行：
 
 ```sh
-git clone https://github.com/imfishink/aidoc-collab.git
+git clone https://github.com/fishinklab/aidoc-collab.git
 cd aidoc-collab
 npm ci
 npm run build
