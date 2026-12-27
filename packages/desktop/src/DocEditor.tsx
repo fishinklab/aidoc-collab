@@ -36,7 +36,7 @@ export function DocEditor(props: Props) {
     const { from, to, empty } = editor.state.selection;
     if (empty || !live.current.editable || dragging.current || editor.view.composing || session.composing()) return;
     const map = sourceIndex(editor.state.doc, live.current.markdown, editor.markdown!);
-    if (map.valid) return map.source(from, to);
+    if (map.canMap(from, to)) return map.source(from, to);
   }
 
   function updateSelection(editor: Editor) {

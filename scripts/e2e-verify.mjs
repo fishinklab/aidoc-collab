@@ -1165,3 +1165,45 @@ test("原位修订：逐键输入链接、追加中文、缩短新增，切换�
     assert.deepEqual(await page.locator(".article a").allTextContents(), [inspiration]);
   }));
 });
+
+test("零修订 GFM 表格：正文键入、删除、批注、提交和采纳保留附录", testOptions(40_000), async (t) => {
+  const setup = await fixture(t);
+  const { filePath } = setup;
+  const base = "# 稿件\n\n正文待改。\n\n删除多字。\n\n- 清单\n\n| 项目 | 依据 |\n|:---|---:|\n| **结果** | `原文` |\n";
+  const [before, remove, note] = ["待改", "多", "清单"];
+  await writeFile(filePath, base);
+  await withDesktop(setup, async page => withClient(setup, async client => {
+    await call(client, "start_review", { filePath });
+    await page.locator(".article table").waitFor();
+    assert.deepEqual(await page.locator(".article th, .article td").allTextContents(), ["项目", "依据", "结果", "原文"]);
+    assert.deepEqual((await readJson(getReviewSidecarPath(filePath))).activeItems, []);
+    await selectText(page, before);
+    await page.keyboard.insertText("已改");
+    await page.locator(".human-card").waitFor();
+    await selectText(page, remove);
+    await page.keyboard.press("Backspace");
+    await page.locator(".human-card").nth(1).waitFor();
+    await selectText(page, note);
+    await page.getByRole("button", { name: "仅批注" }).click();
+    await page.locator(".human-card").nth(2).waitFor();
+    assert.equal(await page.getByRole("alert").count(), 0);
+    await page.getByRole("button", { name: "提交给 AI (3)", exact: true }).click();
+    await page.getByText("等待 AI 回复中…", { exact: true }).waitFor();
+    const { submission } = await call(client, "get_submission", { filePath });
+    const { changes, comments } = submission.ungrouped;
+    assert.equal(changes.length, 2);
+    assert.equal(comments[0].anchor.exact, note);
+    assert.equal(await readFile(filePath, "utf8"), base);
+    await call(client, "start_review", {
+      filePath, groups: [reasonGroup("A", "orange", "正文", "按反馈修改")],
+      items: changes.map(({ anchor, originalText, proposedText, kind }, i) => ({
+        id: "table-" + i, groupId: "A", author: "ai", status: "pending", createdAt,
+        anchor, originalText, proposedText, kind,
+      })),
+    });
+    await page.getByRole("button", { name: "全部采纳", exact: true }).click();
+    await page.getByText("已采纳修订", { exact: true }).waitFor();
+    assert.equal(await readFile(filePath, "utf8"), base.replace(before, "已改").replace(remove, ""));
+    assert.equal(await page.getByRole("alert").count(), 0);
+  }));
+});

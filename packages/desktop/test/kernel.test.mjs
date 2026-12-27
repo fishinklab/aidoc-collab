@@ -213,3 +213,72 @@ test("同段重复句按源位置移除，不会改动前后相同文本", () =>
   assert.equal(resolveQuoteAnchor(base, items[0].anchor).start, start);
   assert.equal(accepted(base, items), sentence.repeat(39));
 });
+
+const appendix = "| 名称  | 依据 |\r\n| :--- | ---: |\r\n| **示例** | `a` \\| b |\r\n";
+test("零修订文末表格：正文改删、跨段删除、批注、撤销重做和采纳保留原始字节", () => {
+  const base = ["# 稿件", "正文甲", "正文乙", "正文丙", "- 清单", appendix].join("\r\n\r\n");
+  const initial = original(base);
+  initial.doc.check();
+  const map = sourceIndex(initial.doc, base, manager);
+  const [, a, b, c, , table] = map.blocks;
+  assert.equal(table.node.type.name, "table");
+  assert.equal(table.node.textContent, "名称依据示例a | b");
+  assert.equal(table.node.lastChild.firstChild.firstChild.marks[0].type.name, "bold");
+  const { start, end } = map.source(c.from + 1, c.to - 1);
+  const anchor = createQuoteAnchor(base, start, end);
+  assert.equal(anchor.exact, "正文丙");
+  const comment = { id: "note", kind: "comment", anchor, originalText: anchor.exact, proposedText: "" };
+  for (const [from, to, text, expected] of [
+    [a.from + 2, a.from + 2, "插入", base.replace("正文甲", "正插入文甲")],
+    [a.from + 3, a.to - 1, "改", base.replace("甲", "改")],
+    [a.from + 3, a.to - 1, "", base.replace("甲", "")],
+    [a.from + 1, b.to - 1, "", base.replace("正文甲\r\n\r\n正文乙\r\n\r\n", "")],
+  ]) {
+    const state = select(initial, from, to);
+    const result = track(state, text ? state.tr.insertText(text) : state.tr.deleteSelection(), manager, base, []);
+    assert.deepEqual(result.view.conflicts, []);
+    let current = state.apply(result.tr);
+    assert.ok(undo(current, tr => { current = current.apply(tr); }));
+    assert.ok(current.doc.eq(initial.doc));
+    assert.ok(redo(current, tr => {
+      current = current.apply(tr);
+      const items = tr.steps.find(step => step instanceof RevisionStep).after;
+      assert.equal(accepted(base, [...items, comment]), expected);
+    }));
+    assert.ok(current.doc.eq(result.tr.doc));
+  }
+});
+
+for (const block of [appendix.trimEnd(), "<div>原始 HTML</div>", "- [x] 待办", "[^1]: 注释"]) {
+  test("仅隔离不安全块，前后同文段落可分别修改 " + block.split("\n")[0], () => {
+    const base = ["相同段落", block, "相同段落"].join("\n\n");
+    const state = original(base);
+    const map = sourceIndex(state.doc, base, manager);
+    for (const part of [map.blocks[0], map.blocks.at(-1)]) {
+      const at = part.from + 1;
+      const offset = part === map.blocks[0] ? 0 : base.lastIndexOf("相同段落");
+      const { items } = track(state, state.tr.insertText("新", at, at + 1), manager, base, []);
+      assert.equal(accepted(base, items), base.slice(0, offset) + "新" + base.slice(offset + 1));
+      const removed = track(state, state.tr.delete(part.from, part.to), manager, base, []);
+      assert.ok(accepted(base, removed.items).includes(block));
+    }
+    assert.throws(() => map.editRange(1, state.doc.content.size - 1, true), /无法安全写回/u);
+    if (map.blocks.length > 2) {
+      const middle = map.blocks[1];
+      assert.throws(() => map.source(middle.from + 1, middle.to - 1), /无法安全写回/u);
+    }
+  });
+}
+
+test("同类型块缺失或额外展开时按内容重新对齐，禁止跨过不可见原文", () => {
+  for (const [base, rendered] of [
+    ["前段\n\n隐藏\n\n后段", "前段\n\n后段"],
+    ["前段\n\n后段", "前段\n\n多出\n\n后段"],
+  ]) {
+    const doc = documentOf(rendered);
+    const map = sourceIndex(doc, base, manager);
+    assert.deepEqual(map.source(1, 3), { start: 0, end: 2 });
+    assert.deepEqual(map.source(doc.content.size - 3, doc.content.size - 1), { start: base.length - 2, end: base.length });
+    assert.throws(() => map.editRange(1, doc.content.size - 1, true), /无法安全写回/u);
+  }
+});

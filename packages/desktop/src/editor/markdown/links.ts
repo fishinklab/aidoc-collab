@@ -1,4 +1,5 @@
 import { Marked, type marked } from "marked";
+import { articleTable } from "./table";
 import StarterKit from "@tiptap/starter-kit";
 
 // 裸链仅识别 ASCII URI。非 ASCII 路径可用尖括号或显式链接消除歧义。
@@ -34,7 +35,9 @@ export function createLexer() {
   return lexer as unknown as typeof marked;
 }
 
-export const articleKit = StarterKit.configure({
+export const articleKit = StarterKit.extend({
+  addExtensions() { return [...(this.parent?.() ?? []), articleTable]; },
+}).configure({
   link: { openOnClick: false, autolink: false, linkOnPaste: false, shouldAutoLink: () => false },
   trailingNode: false,
 });

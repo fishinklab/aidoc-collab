@@ -1,9 +1,11 @@
 import type { Node } from "@tiptap/pm/model";
 import type { MarkdownManager } from "@tiptap/markdown";
 import type { Range } from "../../revisions";
-import { conflict } from "../protocol/edit";
 
-interface Block extends Range { from: number; to: number; node: Node }
+export const unmapped = "所选内容包含无法安全写回的 Markdown 块。请在该块之外编辑，原文已保留。";
+interface Slot extends Range { type: string; safe: boolean }
+
+interface Block extends Slot { from: number; to: number; node: Node }
 interface Run extends Range { from: number; to: number }
 
 // Marked 会把 CRLF 折成 LF。所有对外位置仍按原文件的 UTF-16 偏移计算。
@@ -15,23 +17,55 @@ function boundaries(raw: string, manager: MarkdownManager) {
     offsets.push(i + 1);
   }
   const tokens = manager.instance.lexer(normalized);
-  const blocks: Range[] = [];
+  const blocks: Slot[] = [];
   let cursor = 0;
-  for (const [i, token] of tokens.entries()) {
-    const start = normalized.indexOf(token.raw, cursor);
-    if (start < 0) throw new Error(conflict);
-    cursor = start + token.raw.length;
-    if (token.type === "space") {
-      const boundary = i === 0 || i === tokens.length - 1;
-      const count = Math.floor((token.raw.match(/\n/gu)?.length ?? 0) / 2) - (boundary ? 0 : 1);
-      for (let j = 0; j < count; j++) {
-        const at = offsets[start + 2 * (j + (i ? 1 : 0))]!;
-        blocks.push({ start: at, end: at });
-      }
-    } else if (token.type !== "def") {
-      blocks.push({ start: offsets[start]!, end: offsets[start + token.raw.replace(/\n+$/u, "").length]! });
+  function spaces(start: number, text: string, boundary: boolean) {
+    const count = Math.floor((text.match(/\n/gu)?.length ?? 0) / 2) - (boundary ? 0 : 1);
+    for (let j = 0; j < count; j++) {
+      const at = offsets[start + 2 * (j + (start ? 1 : 0))]!;
+      blocks.push({ start: at, end: at, type: "paragraph", safe: true });
     }
   }
+  for (const [i, token] of tokens.entries()) {
+    const start = normalized.indexOf(token.raw, cursor);
+    if (start < 0) continue;
+    cursor = start + token.raw.length;
+    const last = i === tokens.length - 1;
+    if (token.type === "space") {
+      spaces(start, token.raw, i === 0 || last);
+      continue;
+    }
+    const body = token.raw.replace(/\n+$/u, "");
+    const range = { start: offsets[start]!, end: offsets[start + body.length]! };
+    switch (token.type) {
+      case "heading":
+      case "paragraph":
+      case "blockquote":
+        blocks.push({ ...range, type: token.type, safe: true });
+        break;
+      case "list":
+        blocks.push({ ...range, type: token.ordered ? "orderedList" : "bulletList",
+          safe: !token.items.some((item: { task?: boolean }) => item.task) });
+        break;
+      case "hr":
+      case "code":
+        blocks.push({ ...range, type: token.type === "hr" ? "horizontalRule" : "codeBlock", safe: true });
+        break;
+      case "def": break;
+      case "table":
+        blocks.push({ ...range, type: "table", safe: false });
+        break;
+      default:
+        // 一个 HTML 或扩展 token 可以生成零到多个节点。逐个占位，禁止反序列化改写。
+        for (const child of manager.parse(body).content ?? []) {
+          blocks.push({ ...range, type: child.type!, safe: false });
+        }
+    }
+    // 与 MarkdownManager 一致，恢复被列表、HTML 等吸收的空行。
+    const gap = tokens[i + 1]?.type !== "space" && /\n[^\S\n]*(?:\n[^\S\n]*)+$/u.exec(token.raw);
+    if (gap) spaces(start + gap.index, gap[0], last);
+  }
+  if (!blocks.length && !raw.trim()) blocks.push({ start: raw.length, end: raw.length, type: "paragraph", safe: true });
   return blocks;
 }
 
@@ -55,11 +89,41 @@ function buildIndex(doc: Node, raw: string, manager: MarkdownManager) {
   const ranges = boundaries(raw, manager);
   const blocks: Block[] = [];
   const runs: Run[] = [];
-  let valid = ranges.length === doc.childCount || (!ranges.length && !raw.trim());
+  // 常规路径按类型线性对齐。遇到缺失或额外节点时，再逐块解析核对内容。
+  const shifted = ranges.length !== doc.childCount || ranges.some((slot, i) => slot.type !== doc.child(i).type.name);
+  const expected = shifted ? ranges.map(slot => {
+    if (!slot.safe) return;
+    if (slot.start === slot.end) return doc.type.schema.nodes.paragraph!.create();
+    const content = manager.parse(raw.slice(slot.start, slot.end)).content;
+    return content?.length === 1 ? doc.type.schema.nodeFromJSON(content[0]!) : undefined;
+  }) : [];
+  // 两端匹配必须一致，否则重复段落可能写到另一处。
+  function align(direction: 1 | -1) {
+    const slots: (Slot | undefined)[] = [];
+    let j = direction === 1 ? 0 : ranges.length - 1;
+    for (let i = direction === 1 ? 0 : doc.childCount - 1; i >= 0 && i < doc.childCount; i += direction) {
+      const node = doc.child(i);
+      let k = j;
+      while (ranges[k]) {
+        const slot = ranges[k]!;
+        if (slot.type === node.type.name && (!shifted || !slot.safe || expected[k]?.eq(node))) break;
+        k += direction;
+      }
+      if (ranges[k]) {
+        slots[i] = ranges[k];
+        j = k + direction;
+      }
+    }
+    return slots;
+  }
+  const forward = align(1), backward = align(-1);
   doc.forEach((node, from, i) => {
-    const range = ranges[i] ?? { start: raw.length, end: raw.length };
+    const range = forward[i] && forward[i] === backward[i] ? forward[i] :
+      { start: raw.length, end: raw.length, type: node.type.name, safe: false };
     const block = { ...range, node, from, to: from + node.nodeSize };
     blocks.push(block);
+    if (!block.safe) return;
+    const runStart = runs.length;
     let cursor = range.start;
     if (node.type.name === "heading") cursor += /^ {0,3}#{1,6}[ \t]+/u.exec(raw.slice(cursor))?.[0].length ?? 0;
     if (node.type.name === "codeBlock" && /^ {0,3}(`{3,}|~{3,})/u.test(raw.slice(cursor))) {
@@ -71,6 +135,10 @@ function buildIndex(doc: Node, raw: string, manager: MarkdownManager) {
     }
     let lastLink = "";
     node.descendants((child, offset) => {
+      if (child.type.name === "table") {
+        block.safe = false;
+        return false;
+      }
       const pos = from + 1 + offset;
       if (child.type.name === "listItem") {
         cursor += /^(?:\s*)(?:[-*+]|\d+[.)])\s+/u.exec(raw.slice(cursor))?.[0].length ?? 0;
@@ -90,7 +158,7 @@ function buildIndex(doc: Node, raw: string, manager: MarkdownManager) {
       const text = child.text ?? "\n";
       if (child.type.name === "hardBreak") {
         const end = raw.indexOf("\n", cursor) + 1;
-        if (!end || end > range.end) valid = false;
+        if (!end || end > range.end) block.safe = false;
         else runs.push({ from: pos, to: pos + 1, start: cursor, end });
         cursor = end;
         return;
@@ -109,7 +177,7 @@ function buildIndex(doc: Node, raw: string, manager: MarkdownManager) {
         }
         const start = raw.indexOf(text[j]!, cursor);
         if (start < 0 || start >= range.end) {
-          valid = false;
+          block.safe = false;
           break;
         }
         let n = 1;
@@ -121,7 +189,22 @@ function buildIndex(doc: Node, raw: string, manager: MarkdownManager) {
         j += n;
       }
     });
+    if (runs.length === runStart || cursor > range.end) block.safe = false;
+    if (!block.safe) runs.length = runStart;
   });
+
+  function adjacent(left: Block, right: Block) {
+    return left.end <= right.start && !raw.slice(left.end, right.start).trim();
+  }
+  function canMap(from: number, to: number) {
+    let previous: Block | undefined;
+    for (const block of blocks) {
+      if (block.to <= from || block.from >= to) continue;
+      if (!block.safe || (previous && !adjacent(previous, block))) return false;
+      previous = block;
+    }
+    return !!previous;
+  }
 
   function edge(pos: number, bias: number) {
     const run = bias < 0 ? runs.findLast((part) => part.from < pos) : runs.find((part) => part.to > pos);
@@ -131,32 +214,41 @@ function buildIndex(doc: Node, raw: string, manager: MarkdownManager) {
     return run.end - (run.to - pos);
   }
   function source(from: number, to: number) {
-    if (!valid) throw new Error(conflict);
+    if (!canMap(from, to)) throw new Error(unmapped);
     if (from === to) {
       const empty = runs.find((part) => part.from === from && part.to === from);
       const prev = runs.findLast((part) => part.to === from);
       const next = runs.find((part) => part.from === from);
-      let at = empty?.start ?? next?.start ?? prev?.end ?? edge(from, 1);
+      const inside = runs.find(part => part.from < from && from < part.to);
+      let at = empty?.start ?? next?.start ?? prev?.end ?? (inside && inside.end - (inside.to - from));
+      if (at === undefined) throw new Error(unmapped);
       if (!next && prev && doc.resolve(from).nodeBefore?.marks.some((mark) => mark.type.name === "link")) {
         const block = blocks.find((part) => part.to === from + 1);
         if (block) at = block.end;
       }
       return { start: at, end: at };
     }
-    return { start: edge(from, 1), end: edge(to, -1) };
+    const start = edge(from, 1), end = edge(to, -1);
+    const first = blocks.find(block => block.to > from)!;
+    const last = blocks.findLast(block => block.from < to)!;
+    if (Math.min(start, end) < first.start || Math.max(start, end) > last.end) throw new Error(unmapped);
+    return { start, end };
   }
   function editRange(from: number, to: number, deleting: boolean) {
     const range = source(from, to);
     if (from === to) return range;
     const first = blocks.find((block) => from < block.to);
     const last = blocks.findLast((block) => to > block.from);
-    if (!first || !last) throw new Error(conflict);
+    if (!first || !last) throw new Error(unmapped);
     const wholeStart = from <= first.from || from === runs.find((r) => r.from >= first.from)?.from;
     const wholeEnd = to >= last.to || to === runs.findLast((r) => r.to <= last.to)?.to;
     if (deleting && wholeStart && wholeEnd) {
       const next = blocks[blocks.indexOf(last) + 1];
       const previous = blocks[blocks.indexOf(first) - 1];
-      return { start: next ? first.start : previous?.end ?? first.start, end: next?.start ?? last.end };
+      // 未渲染的定义或 HTML 也属于原文，不能随相邻整段一起删掉。
+      if (next?.safe && adjacent(last, next)) return { start: first.start, end: next.start };
+      if (previous?.safe && adjacent(previous, first)) return { start: previous.end, end: last.end };
+      return { start: first.start, end: last.end };
     }
     if (deleting && first !== last) {
       if (wholeStart) range.start = first.start;
@@ -204,5 +296,5 @@ function buildIndex(doc: Node, raw: string, manager: MarkdownManager) {
     }
     return result;
   }
-  return { source, editRange, point, spans, blocks, valid };
+  return { source, editRange, point, spans, blocks, canMap };
 }

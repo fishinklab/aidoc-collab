@@ -6,7 +6,7 @@ import { ReplaceStep, Step, StepResult } from "@tiptap/pm/transform";
 import type { RevisionItem } from "@aidoc-collab/shared";
 import { humanWorking, type Patch } from "../../revisions";
 import { conflict, revise } from "../protocol/edit";
-import { parseDocument, sourceIndex } from "../markdown/source";
+import { parseDocument, sourceIndex, unmapped } from "../markdown/source";
 
 // 删除时文档节点无需变动。这个可逆步骤使修订本身也参加 PM 的选区恢复和 undo/redo。
 export class RevisionStep extends Step {
@@ -39,7 +39,7 @@ function structuralPatch(state: EditorState, tr: Transaction, index: ReturnType<
   while (left < a && left < b && old.child(left) === next.child(left)) left++;
   while (a > left && b > left && old.child(a - 1) === next.child(b - 1)) { a--; b--; }
   const first = index.blocks[left], last = index.blocks[a - 1];
-  if (!first || !last || a <= left || !index.valid) throw new Error(conflict);
+  if (!first || !last || a <= left || !index.canMap(first.from, last.to)) throw new Error(unmapped);
   const original = raw.slice(first.start, last.end);
   const text = manager.serialize({ type: "doc", content: next.toJSON().content.slice(left, b) });
   let prefix = 0, suffix = 0;
